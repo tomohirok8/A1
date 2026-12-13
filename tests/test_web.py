@@ -5,12 +5,19 @@ import urllib.request
 
 import pytest
 
-from furusato.web import make_server, parse_inputs
+from furusato import store
+from furusato.models import Inputs
+from furusato.web import DEFAULT_SALARY, STATIC_DIR, make_server, parse_inputs
 
 
-@pytest.fixture(scope="module")
-def base_url():
-    server = make_server(0)
+@pytest.fixture
+def data_path(tmp_path):
+    return tmp_path / "data" / "furusato.json"
+
+
+@pytest.fixture
+def base_url(data_path):
+    server = make_server(0, data_path)  # 実際の保存ファイルには触れない
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     yield f"http://127.0.0.1:{server.server_address[1]}"
@@ -41,7 +48,7 @@ def test_unknown_paths_are_404(base_url):
 
 
 def test_years(base_url):
-    status, body = request(base_url + "/api/years")
+    status, body = request(base_url + "/api/data")
     data = json.loads(body)
     assert status == 200 and data["default"] == 2026 and 2025 in data["years"]
 
@@ -126,3 +133,58 @@ def test_donated_is_validated():
     assert parse_inputs({**base, "donated": 30_000}).donated == 30_000
     with pytest.raises(ValueError, match="寄付済みの額"):
         parse_inputs({**base, "donated": -1})
+
+
+def save(base_url, inputs, **extra):
+    status, body = request(base_url + "/api/save", {"inputs": inputs, **extra})
+    return status, json.loads(body)
+
+
+def test_save_keeps_each_year_in_one_file(base_url, data_path):
+    assert save(base_url, {"year": 2026, "salary": 6_000_000})[0] == 200
+    assert save(base_url, {"year": 2027, "salary": 7_000_000})[0] == 200
+    years = store.load(data_path)
+    assert {y: e["inputs"]["salary"] for y, e in years.items()} == {"2026": 6_000_000, "2027": 7_000_000}
+    assert years["2026"]["result"]["donation_limit"] > 0
+    assert [p.name for p in data_path.parent.iterdir()] == ["furusato.json"]
+    data = json.loads(request(base_url + "/api/data")[1])
+    assert data["years"] == [2027, 2026, 2025] and data["default"] == 2027
+
+
+def test_save_asks_before_overwriting_non_default_values(base_url, data_path):
+    first = {"year": 2026, "salary": 6_000_000}
+    second = {"year": 2026, "salary": 7_000_000}
+    save(base_url, first)
+    assert save(base_url, first)[0] == 200  # 同じ値なら確認しない
+    status, body = save(base_url, second)
+    assert status == 409 and "2026年" in body["error"]
+    assert store.load(data_path)["2026"]["inputs"]["salary"] == 6_000_000
+    assert save(base_url, second, overwrite=True)[0] == 200
+    assert store.load(data_path)["2026"]["inputs"]["salary"] == 7_000_000
+
+
+def test_save_over_default_values_needs_no_confirmation(base_url):
+    assert save(base_url, {"year": 2026, "salary": DEFAULT_SALARY})[0] == 200
+    assert save(base_url, {"year": 2026, "salary": 7_000_000})[0] == 200
+
+
+def test_default_salary_matches_the_page():
+    html = (STATIC_DIR / "index.html").read_text(encoding="utf-8")
+    assert f'name="salary" value="{DEFAULT_SALARY}"' in html
+    assert Inputs(year=2026, salary=DEFAULT_SALARY).pref_rate_pct == 4
+
+
+def test_broken_file_is_reported_and_not_overwritten(base_url, data_path):
+    data_path.parent.mkdir()
+    data_path.write_text("{oops", encoding="utf-8")
+    assert "error" in json.loads(request(base_url + "/api/data")[1])
+    assert save(base_url, {"year": 2026, "salary": 1})[0] == 500
+    assert data_path.read_text(encoding="utf-8") == "{oops"
+
+
+def test_save_rejects_bad_input_and_foreign_origin(base_url, data_path):
+    assert save(base_url, {"year": 2026, "salary": -1})[0] == 400
+    assert save(base_url, {"year": 1999, "salary": 1})[0] == 400
+    payload = {"inputs": {"year": 2026, "salary": 1}}
+    assert request(base_url + "/api/save", payload, {"Origin": "http://evil.example"})[0] == 403
+    assert not data_path.exists()

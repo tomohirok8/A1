@@ -15,11 +15,21 @@
 <main class="layout">
   <form id="form" class="inputs" autocomplete="off" novalidate>
     <section class="card">
-      <h2>収入・家族</h2>
+      <h2>寄付する年</h2>
       <label class="field">
-        <span>寄付する年</span>
+        <span>表示する年</span>
         <select name="year" id="year"></select>
       </label>
+      <div class="add-year">
+        <label class="field small"><span>追加する年（西暦）</span><input type="number" id="new-year" step="1" inputmode="numeric"></label>
+        <button type="button" id="add-year" class="button">年を追加</button>
+      </div>
+      <p class="error" id="year-error" hidden></p>
+      <p class="note">入力値は年ごとに1つのファイルへ保存します。追加した年は、保存すると次回も表示されます。</p>
+    </section>
+
+    <section class="card">
+      <h2>収入・家族</h2>
       <label class="field">
         <span>給与収入（年収・額面）</span>
         <input type="number" name="salary" value="5000000" min="0" step="10000" inputmode="numeric">
@@ -142,10 +152,11 @@
       <p class="error" id="error" hidden></p>
       <ul class="warnings" id="warnings"></ul>
       <div class="actions">
-        <button type="button" id="save" class="button" disabled>ファイルに保存（JSON）</button>
-        <button type="button" id="load" class="button">保存したファイルを読み込む</button>
+        <button type="button" id="save" class="button" disabled>保存</button>
+        <button type="button" id="load" class="button">以前のJSONを取り込む</button>
         <input type="file" id="load-file" accept=".json,application/json" hidden>
       </div>
+      <p class="note" id="save-status" role="status"></p>
       <details open>
         <summary>寄付前と寄付後の比較</summary>
         <table class="breakdown compare">
@@ -166,6 +177,14 @@
     </p>
   </aside>
 </main>
+
+<dialog id="confirm" aria-labelledby="confirm-message">
+  <p id="confirm-message"></p>
+  <div class="actions">
+    <button type="button" id="confirm-cancel" class="button">キャンセル</button>
+    <button type="button" id="confirm-ok" class="button primary"></button>
+  </div>
+</dialog>
 
 <script src="/app.js"></script>
 </body>

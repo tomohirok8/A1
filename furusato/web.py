@@ -7,15 +7,18 @@ from __future__ import annotations
 
 import argparse
 import json
+import threading
 import webbrowser
 from dataclasses import asdict, fields
+from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Dict
 
+from . import store
 from .limit import calculate
 from .models import MEDICAL_MODES, Inputs
-from .params import PARAMS_BY_YEAR
+from .params import MAX_YEAR, MIN_YEAR, PARAMS_BY_YEAR
 
 HOST = "127.0.0.1"
 DEFAULT_PORT = 8765
@@ -31,6 +34,9 @@ STATIC_FILES = {
     "/style.css": ("style.css", "text/css; charset=utf-8"),
 }
 ALLOWED_HOSTS = {"127.0.0.1", "localhost"}
+
+DEFAULT_SALARY = 5_000_000  # index.html の初期値と同じ（ほかの項目は Inputs の初期値と同じ）
+SAVE_LOCK = threading.Lock()
 
 # エラーメッセージに出す項目名
 FIELD_LABELS = {
@@ -105,9 +111,34 @@ def parse_inputs(data: Any) -> Inputs:
     for required in ("year", "salary"):
         if required not in values:
             raise ValueError(f"{FIELD_LABELS[required]} は必須です。")
-    if values["year"] not in PARAMS_BY_YEAR:
-        raise ValueError("対応していない年です。")
+    if not MIN_YEAR <= values["year"] <= MAX_YEAR:
+        raise ValueError(f"年は{MIN_YEAR}〜{MAX_YEAR}の範囲で入力してください。")
     return Inputs(**values)
+
+
+def needs_confirmation(saved: Dict[str, Any], new: Inputs) -> bool:
+    """保存済みの値が初期値でも今回と同じ値でもなければ、上書きの確認が必要。"""
+    try:
+        old = parse_inputs(saved["inputs"])
+    except ValueError:
+        return True
+    return old not in (new, Inputs(year=new.year, salary=DEFAULT_SALARY))
+
+
+def saved_data(path: Path) -> Dict[str, Any]:
+    """画面の初期表示に使う、選べる年と保存済みデータ。"""
+    payload: Dict[str, Any] = {"saved": {}, "min_year": MIN_YEAR, "max_year": MAX_YEAR}
+    try:
+        payload["saved"] = {
+            year: {"saved_at": entry.get("saved_at"), "inputs": entry["inputs"]}
+            for year, entry in store.load(path).items()
+        }
+    except store.StoreError as e:
+        payload["error"] = str(e)
+    saved_years = {int(y) for y in payload["saved"]}
+    payload["years"] = sorted(saved_years | set(PARAMS_BY_YEAR), reverse=True)
+    payload["default"] = max(saved_years or PARAMS_BY_YEAR)
+    return payload
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -120,6 +151,11 @@ class Handler(BaseHTTPRequestHandler):
         # 別サイトから localhost を叩かれる（DNS リバインディング）のを防ぐ
         host = (self.headers.get("Host") or "").rsplit(":", 1)[0]
         return host in ALLOWED_HOSTS
+
+    def _origin_allowed(self) -> bool:
+        # 別サイトのページから保存データを書き換えられるのを防ぐ
+        origin = self.headers.get("Origin")
+        return origin is None or origin == f"http://{self.headers.get('Host')}"
 
     def _send(self, status: int, body: bytes, content_type: str) -> None:
         self.send_response(status)
@@ -138,18 +174,17 @@ class Handler(BaseHTTPRequestHandler):
         if not self._host_allowed():
             return self._send_json(403, {"error": "forbidden"})
         path = self.path.split("?", 1)[0]
-        if path == "/api/years":
-            years = sorted(PARAMS_BY_YEAR, reverse=True)
-            return self._send_json(200, {"years": years, "default": years[0]})
+        if path == "/api/data":
+            return self._send_json(200, saved_data(self.server.data_path))
         if path in STATIC_FILES:
             name, content_type = STATIC_FILES[path]
             return self._send(200, (STATIC_DIR / name).read_bytes(), content_type)
         self._send_json(404, {"error": "not found"})
 
     def do_POST(self) -> None:  # noqa: N802
-        if not self._host_allowed():
+        if not self._host_allowed() or not self._origin_allowed():
             return self._send_json(403, {"error": "forbidden"})
-        if self.path != "/api/calculate":
+        if self.path not in ("/api/calculate", "/api/save"):
             return self._send_json(404, {"error": "not found"})
         try:
             length = int(self.headers.get("Content-Length") or 0)
@@ -158,30 +193,64 @@ class Handler(BaseHTTPRequestHandler):
         if not 0 < length <= MAX_BODY:
             return self._send_json(400, {"error": "リクエストの大きさが正しくありません。"})
         try:
-            inputs = parse_inputs(json.loads(self.rfile.read(length)))
+            data = json.loads(self.rfile.read(length))
+            overwrite = False
+            if self.path == "/api/save":
+                if not isinstance(data, dict):
+                    raise ValueError("入力の形式が正しくありません。")
+                overwrite = data.get("overwrite") is True
+                data = data.get("inputs")
+            inputs = parse_inputs(data)
         except (ValueError, UnicodeDecodeError) as e:  # json.JSONDecodeError は ValueError
             message = str(e) if not isinstance(e, json.JSONDecodeError) else "JSON の形式が正しくありません。"
             return self._send_json(400, {"error": message})
+        if self.path == "/api/save":
+            return self._save(inputs, overwrite)
         self._send_json(200, asdict(calculate(inputs)))
 
+    def _save(self, inputs: Inputs, overwrite: bool) -> None:
+        path = self.server.data_path
+        entry = {
+            "saved_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            "inputs": asdict(inputs),
+            "result": asdict(calculate(inputs)),
+        }
+        try:
+            with SAVE_LOCK:
+                saved = store.load(path).get(str(inputs.year))
+                if saved and not overwrite and needs_confirmation(saved, inputs):
+                    return self._send_json(409, {"error": f"{inputs.year}年のデータは保存済みです。"})
+                store.save_year(path, inputs.year, entry)
+        except store.StoreError as e:
+            return self._send_json(500, {"error": str(e)})
+        self._send_json(200, {"saved_at": entry["saved_at"], "inputs": entry["inputs"]})
 
-def make_server(port: int = DEFAULT_PORT) -> ThreadingHTTPServer:
+
+class Server(ThreadingHTTPServer):
+    data_path: Path = store.DEFAULT_PATH
+
+
+def make_server(port: int = DEFAULT_PORT, data_path: Path = store.DEFAULT_PATH) -> Server:
     """指定ポートが使用中なら空いているポートで起動する。"""
     try:
-        return ThreadingHTTPServer((HOST, port), Handler)
+        server = Server((HOST, port), Handler)
     except OSError:
-        return ThreadingHTTPServer((HOST, 0), Handler)
+        server = Server((HOST, 0), Handler)
+    server.data_path = data_path
+    return server
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="ふるさと納税 控除上限額シミュレーター")
     parser.add_argument("--port", type=int, default=DEFAULT_PORT)
     parser.add_argument("--no-browser", action="store_true", help="ブラウザを自動で開かない")
+    parser.add_argument("--data", type=Path, default=store.DEFAULT_PATH, help="保存ファイルの場所")
     args = parser.parse_args()
 
-    server = make_server(args.port)
+    server = make_server(args.port, args.data)
     url = f"http://localhost:{server.server_address[1]}/"
     print(f"起動しました: {url}")
+    print(f"保存ファイル: {args.data}")
     print("終了するには Ctrl+C を押すか、このウィンドウを閉じてください。")
     if not args.no_browser:
         webbrowser.open(url)

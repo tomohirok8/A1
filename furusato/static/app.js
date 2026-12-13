@@ -1,6 +1,6 @@
 "use strict";
 
-// 画面の入力を集めて Python 側の /api/calculate に送り、結果を表示するだけ。計算はしない。
+// 画面の入力を集めて Python 側の /api/calculate に送り、結果を表示する。計算と保存は Python 側で行う。
 
 const form = document.getElementById("form");
 const els = form.elements;
@@ -98,9 +98,6 @@ function row(label, value, note, raw) {
   }
   return tr;
 }
-
-let lastResult = null; // 保存ボタン用：最後に正しく計算できた入力と結果
-let lastInputs = null;
 
 function signedYen(value) {
   if (value === 0) return "0円";
@@ -216,18 +213,15 @@ let timer = null;
 
 async function recalc() {
   const id = ++latest;
-  const sent = collect();
   try {
     const res = await fetch("/api/calculate", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(sent),
+      body: JSON.stringify(collect()),
     });
     const body = await res.json();
     if (id !== latest) return; // 古い応答は捨てる
     if (res.ok) {
-      lastInputs = sent;
-      lastResult = body;
       document.getElementById("save").disabled = false;
       render(body);
     } else {
@@ -239,31 +233,126 @@ async function recalc() {
   }
 }
 
-function pad(n) {
-  return String(n).padStart(2, "0");
+let savedData = {}; // 年 → { saved_at, inputs }
+let yearRange = { min: 0, max: 0 };
+let currentYear = 0;
+let baseline = ""; // 最後に表示・保存した時点の入力。未保存の変更の判定に使う
+
+function isDirty() {
+  return JSON.stringify({ ...collect(), year: currentYear }) !== baseline;
 }
 
-function saveFile() {
-  if (!lastResult) return;
-  const now = new Date();
-  const stamp = `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}-${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}`;
-  const data = {
-    saved_at: now.toISOString(),
-    inputs: lastInputs,
-    result: lastResult,
-  };
-  const blob = new Blob([JSON.stringify(data, null, 2)], { type: "application/json" });
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement("a");
-  a.href = url;
-  a.download = `furusato-${stamp}.json`;
-  document.body.appendChild(a);
-  a.click();
-  a.remove();
-  URL.revokeObjectURL(url);
+function updateSaveStatus() {
+  const saved = savedData[currentYear];
+  let text = `${currentYear}年：まだ保存していません。`;
+  if (saved) {
+    const at = saved.saved_at ? new Date(saved.saved_at).toLocaleString("ja-JP") : "日時不明";
+    text = `${currentYear}年：保存済み（${at}）`;
+    if (isDirty()) text += "。未保存の変更があります。";
+  }
+  document.getElementById("save-status").textContent = text;
 }
 
-// 保存した JSON の inputs を画面に戻す。画面専用のチェック（配偶者あり等）は値から復元する。
+function askConfirm(message, okLabel) {
+  const dialog = document.getElementById("confirm");
+  document.getElementById("confirm-message").textContent = message;
+  document.getElementById("confirm-ok").textContent = okLabel;
+  dialog.returnValue = "";
+  dialog.showModal();
+  return new Promise((resolve) => {
+    dialog.addEventListener("close", () => resolve(dialog.returnValue === "ok"), { once: true });
+  });
+}
+
+async function confirmDiscard() {
+  return !isDirty() || askConfirm(`${currentYear}年に保存していない変更があります。破棄しますか？`, "破棄する");
+}
+
+async function postSave(inputs, overwrite) {
+  const res = await fetch("/api/save", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ inputs, overwrite }),
+  });
+  return { status: res.status, body: await res.json() };
+}
+
+async function save() {
+  const inputs = collect();
+  try {
+    let { status, body } = await postSave(inputs, false);
+    if (status === 409) {
+      if (!(await askConfirm(`${body.error}上書きしますか？`, "上書きする"))) return;
+      ({ status, body } = await postSave(inputs, true));
+    }
+    if (status !== 200) {
+      showError(body.error || "保存できませんでした。");
+      return;
+    }
+    savedData[inputs.year] = body;
+    baseline = JSON.stringify(inputs);
+    document.getElementById("error").hidden = true;
+    updateSaveStatus();
+  } catch (e) {
+    showError("サーバーに接続できません。起動中のウィンドウを確認してください。");
+  }
+}
+
+function yearLabel(y) {
+  const era = y === 2019 ? "令和元" : `令和${y - 2018}`;
+  return `${y}年（${era}年分の所得税）`;
+}
+
+function addYearOption(year) {
+  const options = [...els.year.options];
+  if (options.some((o) => Number(o.value) === year)) return;
+  const opt = document.createElement("option");
+  opt.value = year;
+  opt.textContent = yearLabel(year);
+  els.year.insertBefore(opt, options.find((o) => Number(o.value) < year) || null);
+}
+
+// その年の保存済みデータ（なければ初期値）を画面に出す
+function showYear(year) {
+  form.reset();
+  els.year.value = String(year);
+  currentYear = year;
+  const years = [...els.year.options].map((o) => Number(o.value));
+  document.getElementById("year-error").hidden = true;
+  // form.reset() で消えないよう defaultValue に入れる
+  document.getElementById("new-year").defaultValue = Math.min(Math.max(...years) + 1, yearRange.max);
+  if (savedData[year]) {
+    try {
+      applyInputs({ ...savedData[year].inputs, year });
+    } catch (e) {
+      showError(`${year}年の保存データを表示できません。${e.message}`);
+    }
+  }
+  baseline = JSON.stringify(collect());
+  schedule();
+}
+
+async function switchYear(year) {
+  if (year === currentYear) return;
+  if (await confirmDiscard()) showYear(year);
+  else els.year.value = String(currentYear);
+}
+
+async function addYear() {
+  const year = Number(document.getElementById("new-year").value);
+  const error = document.getElementById("year-error");
+  const valid = Number.isInteger(year) && year >= yearRange.min && year <= yearRange.max;
+  error.hidden = valid;
+  if (!valid) {
+    error.textContent = `${yearRange.min}〜${yearRange.max}の西暦を入力してください。`;
+    return;
+  }
+  if (year !== currentYear && !(await confirmDiscard())) return;
+  addYearOption(year);
+  if (year !== currentYear) showYear(year);
+}
+
+// 保存データの inputs を画面に戻す。画面専用のチェック（配偶者あり等）は値から復元する。
 const NUMBER_FIELDS = [
   "salary", "social_insurance", "spouse_salary", "dependents_young", "dependents_teen",
   "dependents_specific", "dependents_general", "dependents_senior", "medical_paid",
@@ -277,9 +366,6 @@ const CHECK_FIELDS = [
 ];
 
 function applyInputs(inp) {
-  const years = [...els.year.options].map((o) => Number(o.value));
-  if (!years.includes(inp.year)) throw new Error(`対応していない年です: ${inp.year}`);
-  els.year.value = String(inp.year);
   for (const name of NUMBER_FIELDS) {
     if (inp[name] === undefined || inp[name] === null) continue;
     if (typeof inp[name] !== "number") throw new Error(`${name} が数値ではありません。`);
@@ -301,13 +387,21 @@ function applyInputs(inp) {
   );
 }
 
-async function loadFile(file) {
+// 以前の「1年分だけの JSON」を、その年の未保存の入力として画面に取り込む
+async function importFile(file) {
   try {
     const data = JSON.parse(await file.text());
-    const inp = data && typeof data === "object" && data.inputs ? data.inputs : data;
-    if (!inp || typeof inp !== "object" || Array.isArray(inp)) throw new Error("形式が正しくありません。");
+    const inp = data && data.inputs;
+    if (!inp || typeof inp !== "object" || !Number.isInteger(inp.year)) throw new Error("形式が正しくありません。");
+    if (inp.year < yearRange.min || inp.year > yearRange.max) throw new Error(`対応していない年です: ${inp.year}`);
+    if (!(await confirmDiscard())) return;
+    addYearOption(inp.year);
+    showYear(inp.year);
+    const before = baseline;
     form.reset();
+    els.year.value = String(inp.year);
     applyInputs(inp);
+    baseline = before;
     schedule();
   } catch (e) {
     showError(`ファイルを読み込めませんでした。${e.message}`);
@@ -316,32 +410,47 @@ async function loadFile(file) {
 
 function schedule() {
   updateVisibility();
+  updateSaveStatus();
   clearTimeout(timer);
   timer = setTimeout(recalc, 150);
 }
 
 async function init() {
-  const res = await fetch("/api/years");
-  const { years, default: selected } = await res.json();
-  for (const y of years) {
-    const opt = document.createElement("option");
-    opt.value = y;
-    opt.textContent = `${y}年（令和${y - 2018}年分の所得税）`;
-    opt.selected = y === selected;
-    els.year.appendChild(opt);
-  }
+  const res = await fetch("/api/data");
+  const data = await res.json();
+  savedData = data.saved;
+  yearRange = { min: data.min_year, max: data.max_year };
+  data.years.forEach(addYearOption);
+
+  // 年の切り替えは入力の変更とは別に扱う（確認が済むまで再計算しない）
+  els.year.addEventListener("input", (e) => e.stopPropagation());
+  els.year.addEventListener("change", (e) => {
+    e.stopPropagation();
+    switchYear(Number(els.year.value));
+  });
+  document.getElementById("add-year").addEventListener("click", addYear);
+
+  const dialog = document.getElementById("confirm");
+  document.getElementById("confirm-ok").addEventListener("click", () => dialog.close("ok"));
+  document.getElementById("confirm-cancel").addEventListener("click", () => dialog.close(""));
+
   form.addEventListener("input", schedule);
   form.addEventListener("change", schedule);
-  document.getElementById("save").addEventListener("click", saveFile);
+  form.addEventListener("submit", (e) => e.preventDefault());
+  document.getElementById("save").addEventListener("click", save);
   const picker = document.getElementById("load-file");
   document.getElementById("load").addEventListener("click", () => picker.click());
   picker.addEventListener("change", () => {
-    if (picker.files[0]) loadFile(picker.files[0]);
+    if (picker.files[0]) importFile(picker.files[0]);
     picker.value = ""; // 同じファイルを続けて選べるようにする
   });
-  form.addEventListener("submit", (e) => e.preventDefault());
-  updateVisibility();
-  recalc();
+
+  showYear(data.default);
+  if (data.error) {
+    const el = document.getElementById("year-error");
+    el.textContent = data.error;
+    el.hidden = false;
+  }
 }
 
 init().catch(() => showError("サーバーに接続できません。起動中のウィンドウを確認してください。"));

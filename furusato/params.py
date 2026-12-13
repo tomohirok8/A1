@@ -205,3 +205,12 @@ PARAMS_BY_YEAR: Dict[int, TaxParams] = {
     2025: PARAMS_R7,
     2026: PARAMS_R8,
 }
+
+# 年の追加で選べる範囲
+MIN_YEAR = 2020
+MAX_YEAR = 2100
+
+
+def params_year(year: int) -> int:
+    """計算に使う税制の年。未対応の年は、いちばん近い対応済みの年で代用する。"""
+    return min(PARAMS_BY_YEAR, key=lambda y: abs(y - year))

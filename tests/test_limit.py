@@ -344,3 +344,9 @@ def test_donation_over_limit_warns_and_burden_grows():
     assert r.over_limit == 50_000 and r.remaining_limit == 0
     assert r.actual_burden > 40_000
     assert any("上限額" in w for w in r.warnings)
+
+
+def test_unsupported_year_uses_nearest_params_with_warning():
+    r = calculate(Inputs(year=2027, salary=5_000_000))
+    assert r.donation_limit == calculate(Inputs(year=2026, salary=5_000_000)).donation_limit
+    assert any("2027年分の税制には未対応" in w for w in r.warnings)

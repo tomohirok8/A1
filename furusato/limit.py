@@ -17,7 +17,7 @@ from .deductions import (
 )
 from .income_tax import floor_thousand, income_tax_base, income_tax_bracket
 from .models import MEDICAL_DEDUCTION, SELF_MEDICATION, Inputs, Result
-from .params import PARAMS_BY_YEAR
+from .params import PARAMS_BY_YEAR, params_year
 from .resident_tax import PER_CAPITA_LEVY, adjustment_credit, loan_credit_to_resident
 from .salary import salary_deduction, salary_income
 
@@ -72,8 +72,13 @@ def _apply_donation(inp: Inputs, r: Result, p, exact_it: int, income: int, after
 
 
 def calculate(inp: Inputs) -> Result:
-    p = PARAMS_BY_YEAR[inp.year]
+    base_year = params_year(inp.year)
+    p = PARAMS_BY_YEAR[base_year]
     r = Result()
+    if base_year != inp.year:
+        r.warnings.append(
+            f"{inp.year}年分の税制には未対応のため、{base_year}年分の税率・控除額で計算した仮の金額です。"
+        )
 
     r.salary_deduction = salary_deduction(inp.salary, p)
     r.salary_income = salary_income(inp.salary, p)
